@@ -54,7 +54,7 @@ has both dates, entry is not submitted and the decision records the reason.
 
 Immediately before a run, `scripts/snapshot-scheduled-data.sh` freezes its
 point-in-time inputs under
-`~/.local/state/backtrader/market-data-snapshots/<profile>/<date>/`. Watchtower
+`~/.local/state/backtrader/market-data-snapshots/<profile>/<date>/`. Historical comparison
 replay starts from this snapshot and does not refresh market data. The optional
 `REPLAY_REFRESH_MARKET_DATA=1` and `REFRESH_MARKET_DATA=1` switches exist only
 for explicit diagnostics, not normal scheduling.
@@ -62,3 +62,7 @@ for explicit diagnostics, not normal scheduling.
 Adjusted prices are intentional: live signal evaluation and replay must see the
 same dividend/split-continuous series. Alpaca prices are used for execution and
 fills, not as a second signal dataset.
+
+Operational closure recovery (`--settle-only`) and manual recovery of missing
+Backtest days use current shared inputs without requiring snapshots. Configure
+`BT_MARKET_CALENDAR_CACHE` for one calendar source shared by all processes.

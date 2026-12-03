@@ -114,7 +114,7 @@ point-in-time snapshot below
 Parquet files are hard-linked when possible (copied otherwise), while ticker
 definitions and indicator panels are copied.
 
-Watchtower reconciliation uses that snapshot and does not access the network by
+Historical Backtest/Alpaca comparison uses that snapshot and does not access the network by
 default. It preserves the frozen history and appends only rows strictly newer
 than the snapshot when later bars are needed to complete the replay. The legacy
 escape hatch `REPLAY_REFRESH_MARKET_DATA=1` is for diagnostics only. Dates before
@@ -191,3 +191,35 @@ performed by restoring that cron file; the legacy scripts remain available.
 Code rollback is a new commit on `prod` reverting the bad release, followed by a
 new production tag and the normal fast-forward update. Do not modify files
 directly in `backtrader-prod`.
+
+## Recovering an unexecuted or failed scheduled Backtest
+
+Alpaca execution is external and independent. An outage of the Backtest/API must
+not require replaying a broker entry handler. `Riesegui Backtest` accepts a profile,
+target session, required capital and operator comment. It works without an
+original receipt, position or data snapshot and always invokes `--mode backtest`.
+The worker resolves the profile configuration at execution, uses available code
+and current local inputs, and records the actual command, commits and execution
+time in a distinct attempt directory. `decisions.json` includes per-session entry
+orders/capital; the collector selects the requested day rather than the last
+`today.json`. Later available bars may supply the exit of that day's trades.
+
+New positions require engine executions; reference prices are never fills.
+Recovery persists only the requested day's missing entries and available exits,
+preserves existing entry quantities/prices and operator cancellations/closures,
+and can be repeated without duplicates. Pending positions not reproduced remain
+visible. Previous completed decisions remain recorded; recovered missing/failed
+receipts are labelled with the recovery job and comment. Jobs retain failures/logs.
+
+Closure-only reconciliation (`--settle-only`) reads the current shared input
+directory, bypassing historical snapshots. Historical 25-day reconstruction and
+its existing archives are unchanged. Future snapshot storage/cleanup is tracked
+in bt-foundation issue #21; no archives are moved or removed by this change.
+
+Set `BT_MARKET_CALENDAR_CACHE` consistently for loaders, engine, API and workers
+to select the single canonical calendar file. The default retains the existing
+shared-config path for compatibility. Calendar files are not copied per attempt.
+Deployment requires the `watchtower_backtest_recovery_jobs.sql` migration before
+the API/worker update, and the common entry-decision history update in every
+profile checkout used for recovery. Neither migration nor publication is part
+of a development test run.

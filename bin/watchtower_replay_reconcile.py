@@ -127,6 +127,14 @@ def prepare_snapshot_replay_config(snapshot: Path, current_config: Path, worktre
 
     target = worktree_bt_core.parent / "replay-config"
     shutil.copytree(snapshot, target)
+    # Historical engines may predate the global calendar resolver. Keep
+    # their expected path as a link to the current global file, never a copy.
+    calendar = Path(os.environ.get('BT_MARKET_CALENDAR_CACHE',
+                                  str(current_config / 'cache' / 'alpaca_calendar_cache.json'))).resolve()
+    link = target / 'cache' / 'alpaca_calendar_cache.json'
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.unlink(missing_ok=True)
+    link.symlink_to(calendar)
     frozen_dir = target / "data" / "d" / "yahoo_adj"
     current_dir = current_config / "data" / "d" / "yahoo_adj"
     for frozen_path in frozen_dir.glob("*.parquet"):
@@ -1025,14 +1033,51 @@ def recover_original_cls_entry_prices(repo, profile, profile_env, version, tradi
         conn.commit()
     return updated
 
+def reconcile_backtest_closures(repo, profile: str, trading_date: date) -> dict[str, Any]:
+    """Reconcile existing Backtest positions using available code and inputs."""
+    import profile_baseline as pbl
+    from scheduled_backtest_recovery import execute_recovery, recovery_cash
+    receipts = repo.list_scheduled_entry_decisions(profile, limit=2000)
+    original = next((row for row in receipts if row['source'] == 'backtest'
+                     and str(row['trading_date'])[:10] == trading_date.isoformat()), None)
+    positions = repo.list_scheduled_entry_settlements(profile, limit=2000)
+    pending = [row for row in positions if row['source'] == 'backtest'
+               and str(row['trading_date'])[:10] == trading_date.isoformat() and row['status'] == 'pending']
+    if original and original.get('run_status') == 'completed' and original.get('outcome') == 'no_orders' and not original.get('orders') and not pending:
+        verification = wr.backtest_replay_verification([], {}, [])
+        repo.upsert_backtest_replay_verification(profile, trading_date, verification)
+        return {'profile': profile, 'trading_date': trading_date.isoformat(),
+                'completed': [], 'missing_closed_trade': [], 'replay_no_trade_reasons': []}
+    run_id = 'closure_' + uuid.uuid4().hex
+    try:
+        payload = (original or {}).get('payload') or {}
+        cash = recovery_cash((payload.get('last_recovery') or {}).get('cash')
+                             or (payload.get('entry') or {}).get('sizing_capital'))
+        env = pbl.load_profile_env(profile, scheduled_dir=SCHEDULED_PROFILES_DIR)
+        output = execute_recovery(env, trading_date, cash, run_id,
+                                  WORKSPACE_ROOT / 'out' / 'watchtower-recoveries' / run_id)
+        result = repo.apply_scheduled_backtest_recovery(profile, trading_date, output, run_id,
+            'Riconciliazione automatica delle chiusure', allow_create=False)
+        remaining = [row['symbol'] for row in repo.list_scheduled_entry_settlements(profile, limit=2000)
+                     if row['source'] == 'backtest' and str(row['trading_date'])[:10] == trading_date.isoformat()
+                     and row['status'] == 'pending']
+        return {'profile': profile, 'trading_date': trading_date.isoformat(),
+                'completed': result['closed'], 'missing_closed_trade': remaining,
+                'run_id': output['run_id'], 'replay_no_trade_reasons': []}
+    except Exception as exc:
+        repo.upsert_backtest_replay_verification(profile, trading_date, {}, status='failed', error=str(exc))
+        raise
+
+
 def reconcile_one_day(repo: "wr.WatchtowerRepository", profile: str, profile_env: dict[str, str],
                        trading_date: date, keep_worktree: bool = False,
                        refreshed_data_keys: set[tuple[str, str, str]] | None = None,
                        baseline_core_commit: str | None = None,
                        settle_only: bool = False) -> dict[str, Any]:
-    version = repo.resolve_params_as_of(profile, trading_date)  # raises if unknown -- never fall back
+    if settle_only:
+        return reconcile_backtest_closures(repo, profile, trading_date)
+    version = repo.resolve_params_as_of(profile, trading_date)  # historical comparison only
     recover_original_cls_entry_prices(repo, profile, profile_env, version, trading_date)
-    replay_cash = None
     code_root = Path(profile_env["CODE_ROOT"]).resolve()
     # Daily run receipts preserve the actual CLI and git provenance. Older
     # timelines can be stale when a production handler missed its recorder.
@@ -1041,8 +1086,6 @@ def reconcile_one_day(repo: "wr.WatchtowerRepository", profile: str, profile_env
         if receipt["trading_date"] != trading_date.isoformat() or receipt["source"] != "backtest" or not receipt.get("artifact_path"):
             continue
         artifact_dir = Path(receipt["artifact_path"]).parent
-        if settle_only:
-            replay_cash = (receipt.get("payload") or {}).get("entry", {}).get("sizing_capital")
         artifact_pattern = "results-*.json" if baseline_core_commit else f"results-{trading_date:%Y%m%d}-*.json"
         for artifact in sorted(artifact_dir.glob(artifact_pattern), reverse=True):
             records = json.loads(artifact.read_text())
@@ -1054,8 +1097,6 @@ def reconcile_one_day(repo: "wr.WatchtowerRepository", profile: str, profile_env
             if str(args.pop("decision_date_override", "")) != trading_date.isoformat():
                 continue
             version = dict(version)
-            if settle_only and replay_cash is None:
-                replay_cash = record.get("input_cash")
             version.update(strategy=record["input_strat"], stratargs=args,
                            core_commit=record["provenance"]["core_commit"],
                            code_commit=record["provenance"].get("code_commit"), id=None)
@@ -1084,17 +1125,7 @@ def reconcile_one_day(repo: "wr.WatchtowerRepository", profile: str, profile_env
     run_tag = f"{profile}_{trading_date:%Y%m%d}"
     worktree_bt_core = create_worktree(bt_core_repo, core_commit, run_tag, code_root / "config-common")
     try:
-        # Settlement must replay the same entry universe as the original
-        # cycle. The live ticker list may have changed while its positions
-        # were open; using it here can silently drop an original position.
         snapshot = market_data_snapshot(profile, trading_date)
-        ticker = str((version.get('metadata') or {}).get('TICKER') or profile_env.get('TICKER') or '')
-        if settle_only and ticker.endswith('.json') and snapshot is None:
-            raise ValueError(
-                'Original entry snapshot unavailable; cannot safely replay a mutable ticker list'
-            )
-        if settle_only and ticker.endswith('.json') and not (snapshot / 'tickers' / ticker).is_file():
-            raise ValueError('Ticker list missing from original entry snapshot')
         replay_config = None
         if snapshot:
             replay_config = prepare_snapshot_replay_config(snapshot, code_root / "config-common", worktree_bt_core)
@@ -1103,14 +1134,12 @@ def reconcile_one_day(repo: "wr.WatchtowerRepository", profile: str, profile_env
                 config_link.unlink()
             config_link.symlink_to(replay_config, target_is_directory=True)
         data_key = replay_data_key(profile_env, version)
-        refreshed = False if settle_only else should_refresh_replay_market_data(profile_env, version)
+        refreshed = should_refresh_replay_market_data(profile_env, version)
         if refreshed and (refreshed_data_keys is None or data_key not in refreshed_data_keys):
             refresh_replay_market_data(worktree_bt_core, profile_env, version)
             if refreshed_data_keys is not None:
                 refreshed_data_keys.add(data_key)
-        if settle_only and replay_cash is None:
-            raise ValueError("Original Backtest sizing capital unavailable; cannot reproduce entries safely")
-        cash = float(replay_cash) if settle_only else resolve_historical_cash(profile_env, trading_date)
+        cash = resolve_historical_cash(profile_env, trading_date)
         run_id = f"reconcile_{profile}_{trading_date:%Y%m%d}_{uuid.uuid4().hex[:6]}"
         trades_path, auction_forced, replay_outpath = run_replay(
             worktree_bt_core, profile_env, version, trading_date, run_id, cash,
@@ -1125,51 +1154,6 @@ def reconcile_one_day(repo: "wr.WatchtowerRepository", profile: str, profile_env
                         if original_receipt else {'checks': [], 'replay_reasons': replay_reasons,
                                                  'original_history_missing': True, 'historical_association_pending': True})
         verification.update(run_id=run_id, core_commit=core_commit)
-        if settle_only:
-            # Complete original Backtest positions only. Never rewrite entry
-            # receipts, inspect Alpaca, or manufacture replacement no-trade causes.
-            completed, missing = [], []
-            original_symbols = {o['symbol'] for o in original_orders if str(o.get('side') or 'buy').lower() == 'buy'}
-            with repo.connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""SELECT id, symbol, qty, entry_price FROM scheduled_entry_settlements
-                        WHERE profile=%s AND trading_date=%s AND source='backtest'
-                          AND status='pending' AND exit_date IS NULL FOR UPDATE""", (profile, trading_date))
-                    for row in wr._cursor_rows(cur):
-                        if row['symbol'] not in original_symbols:
-                            continue
-                        trade = bt_entries.get(row["symbol"])
-                        evidence = {"origin": "backtest_closure_replay", "run_id": run_id,
-                                    "core_commit": core_commit, "outpath": str(replay_outpath)}
-                        if trade:
-                            qty = float(row["qty"])
-                            entry_price = float(row["entry_price"]) if row["entry_price"] is not None else None
-                            exit_price = float(trade["bt_exit_price"])
-                            pnl = (exit_price - entry_price) * qty if entry_price is not None else None
-                            evidence = {"exit_price_source": "backtest_replay", "exit_run_id": run_id}
-                            cur.execute("""UPDATE scheduled_entry_settlements SET status='closed',
-                                exit_date=%s, exit_price=%s, pnl=%s, pnl_pct=%s,
-                                detail=detail || %s::jsonb, updated_at=NOW() WHERE id=%s""",
-                                (trade["bt_exit_date"], exit_price, pnl,
-                                 (exit_price/entry_price-1)*100 if entry_price else None,
-                                 wr.stable_json(evidence), row["id"]))
-                            completed.append(row["symbol"])
-                        else:
-                            # Missing from closed trades does not alone prove
-                            # a changed decision: the exit bar may not exist yet.
-                            evidence["pending_reason"] = "replay_closed_trade_missing"
-                            if replay_reasons:
-                                evidence["pending_reason"] = "replay_decision_divergence"
-                            evidence = {"pending_reason": evidence["pending_reason"]}
-                            cur.execute("""UPDATE scheduled_entry_settlements SET
-                                detail=detail || %s::jsonb, updated_at=NOW() WHERE id=%s""",
-                                (wr.stable_json(evidence), row["id"]))
-                            missing.append(row["symbol"])
-                conn.commit()
-            repo.upsert_backtest_replay_verification(profile, trading_date, verification)
-            return {"profile": profile, "trading_date": trading_date.isoformat(),
-                    "completed": completed, "missing_closed_trade": missing, "run_id": run_id,
-                    "replay_no_trade_reasons": replay_reasons}
         repo.upsert_backtest_replay_verification(profile, trading_date, verification)
         pending_bt_entries = False
         if not bt_entries and not (baseline_core_commit and replay_reasons):

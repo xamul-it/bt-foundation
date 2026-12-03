@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import sys
@@ -24,7 +25,7 @@ import watchtower_backfill_current_params as backfill  # noqa: E402
 from watchtower_runtime import WatchtowerRepository  # noqa: E402
 
 
-ALLOWED_KINDS = {"baseline_build", "backtest_rebuild", "simulation", "market_data_refresh"}
+ALLOWED_KINDS = {"baseline_build", "backtest_rebuild", "simulation", "market_data_refresh", "backtest_recovery"}
 
 
 class Heartbeat:
@@ -83,6 +84,31 @@ def run_rebuild(repo, row, snapshot):
     )
 
 
+def run_backtest_recovery(repo, row, snapshot):
+    from scheduled_backtest_recovery import execute_recovery
+    profile = snapshot['profile']
+    trading_date = date.fromisoformat(snapshot['trading_date'])
+    # Resolve available code and resources at execution, not from a date snapshot.
+    profile_env = pbl.load_profile_env(profile)
+    repo.update_calculation_progress(row['id'], row['worker_token'], progress_done=0,
+                                     phase='backtest_recovery', processing_date=trading_date)
+    lock_path = Path(os.environ.get('BT_WATCHTOWER_MAINTENANCE_LOCK',
+                                   f'/run/user/{os.getuid()}/backtrader-watchtower-maintenance.lock'))
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open('a+') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        workdir = WORKSPACE_ROOT / 'out' / 'watchtower-recoveries' / row['id']
+        output = execute_recovery(profile_env, trading_date, snapshot['cash'], row['id'], workdir)
+        result = repo.apply_scheduled_backtest_recovery(profile, trading_date, output,
+                                                       row['id'], snapshot['comment'])
+        try:
+            repo.reconcile_scheduled_entry_decisions(profile, trading_date)
+        except Exception as exc:
+            result['comparison_warning'] = str(exc)
+    repo.update_calculation_progress(row['id'], row['worker_token'], progress_done=1, phase='backtest_recovery')
+    return result
+
+
 def run_simulation(repo, row, snapshot):
     from simulation_studio import execute_simulation
     repo.update_calculation_progress(row['id'], row['worker_token'], progress_done=0, phase='backtest')
@@ -133,7 +159,7 @@ def main():
     print(json.dumps({"job_id": row["id"], "kind": row["kind"], "profile": row["profile"]}), flush=True)
     with Heartbeat(repo, row["id"], args.worker_token):
         try:
-            runner = {'baseline_build': run_baseline, 'backtest_rebuild': run_rebuild,
+            runner = {'baseline_build': run_baseline, 'backtest_rebuild': run_rebuild, 'backtest_recovery': run_backtest_recovery,
                       'simulation': run_simulation, 'market_data_refresh': run_market_refresh}[row['kind']]
             result = runner(repo, row, snapshot)
             failures = int(result.get("failed") or 0)
