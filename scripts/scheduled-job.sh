@@ -142,5 +142,10 @@ fi
 LOG_FILE=$LOG_DIR/$(date +%F).log
 exec > >(tee -a "$LOG_FILE") 2>&1
 echo "[$(date '+%F %T %Z')] START profile=$PROFILE phase=$PHASE"
-"$HANDLER_PATH" "$@"
+market_day=$("$CODE_ROOT/bt-core/.venv/bin/python" "$CODE_ROOT/scripts/scheduled/market_day.py")
+case "$market_day" in
+    open) "$HANDLER_PATH" "$@" ;;
+    market_closed) echo "market_closed: Mercato chiuso, fase $PHASE saltata" ;;
+    *) echo "Unexpected calendar result: $market_day" >&2; exit 78 ;;
+esac
 echo "[$(date '+%F %T %Z')] END profile=$PROFILE phase=$PHASE"
